@@ -1,0 +1,30 @@
+name: Imagem Docker
+
+# Monta a imagem e confere que o app funciona sem root. Não publica nada e não usa segredos.
+on:
+  pull_request:
+    paths: ['Dockerfile', '.dockerignore', '.github/workflows/imagem-docker.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  imagem:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: docker build -t app:ci .
+      - name: Não roda como root
+        run: test "$(docker run --rm --entrypoint id app:ci -u)" != 0
+      - name: O app funciona
+        run: |
+          docker run -d --name app -p 127.0.0.1:8080:8080 app:ci
+          for i in $(seq 1 30); do
+            curl -fsS -o /dev/null http://127.0.0.1:8080/ && exit 0
+            sleep 2
+          done
+          docker logs app
+          exit 1
