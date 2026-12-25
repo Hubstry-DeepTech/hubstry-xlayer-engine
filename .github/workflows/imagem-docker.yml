@@ -1,9 +1,11 @@
 name: Imagem Docker
 
-# Monta a imagem e confere que o app funciona sem root. Não publica nada e não usa segredos.
+# Monta a imagem, confere que o app funciona sem root e compara com a imagem da main.
+# Não publica nada e não usa segredos: o acesso à Chainguard é temporário e só baixa imagens.
+# PR vindo de fork não recebe esse acesso, então este teste falha nele.
 on:
   pull_request:
-    paths: ['Dockerfile', '.dockerignore', '.github/workflows/imagem-docker.yml']
+    paths: ['Dockerfile', '.dockerignore', 'requirements.txt', '.github/workflows/imagem-docker.yml']
 
 permissions:
   contents: read
@@ -11,14 +13,25 @@ permissions:
 jobs:
   imagem:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Acesso à Chainguard
+        uses: chainguard-dev/setup-chainctl@bfe7503a12660737d9d66d02d2610a399d804316 # v0.6.0
+        with:
+          identity: 551ba09a56d62b9403cc7773528900c83d47b69d/9b096e5527b90564
       - run: docker build -t app:ci .
       - name: Não roda como root
-        run: test "$(docker run --rm --entrypoint id app:ci -u)" != 0
+        run: test "$(docker run --rm app:ci python -c 'import os; print(os.getuid())')" != 0
+      - name: Bibliotecas e testes funcionam na imagem
+        run: |
+          docker run --rm --network none app:ci python -c 'import boto3, dimod, neal, networkx, numpy, pandas, pyarrow.parquet'
+          docker run --rm --network none app:ci python -m pytest -q -p no:cacheprovider
       - name: O app funciona
         run: |
           docker run -d --name app -p 127.0.0.1:8080:8080 app:ci
@@ -28,3 +41,32 @@ jobs:
           done
           docker logs app
           exit 1
+      - name: Antes e depois
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch -q --depth=1 origin "$BASE"
+          git worktree add -q /tmp/antes "$BASE"
+          docker build -q -t app:antes /tmp/antes
+          mkdir -p /tmp/scan /tmp/trivy
+          docker save app:antes -o /tmp/scan/antes.tar
+          docker save app:ci -o /tmp/scan/depois.tar
+          for v in antes depois; do
+            docker run --rm -v /tmp/scan:/scan -v /tmp/trivy:/root/.cache aquasec/trivy:0.76.1 \
+              image --quiet --scanners vuln --format json --output "/scan/$v.json" --input "/scan/$v.tar"
+          done
+          sudo chown -R "$USER" /tmp/scan
+          {
+            echo '| Imagem | Tamanho (MB) | Críticas | Altas | Médias | Baixas | Total |'
+            echo '|---|---|---|---|---|---|---|'
+            for v in antes depois; do
+              tag=$([ "$v" = antes ] && echo app:antes || echo app:ci)
+              mb=$(( $(docker image inspect -f '{{.Size}}' "$tag") / 1000000 ))
+              jq -r --arg v "$v" --arg mb "$mb" '
+                [.Results[]?.Vulnerabilities[]?.Severity] as $s
+                | def n(x): [$s[] | select(. == x)] | length;
+                "| \($v) | \($mb) | \(n("CRITICAL")) | \(n("HIGH")) | \(n("MEDIUM")) | \(n("LOW")) | \($s | length) |"
+              ' "/tmp/scan/$v.json"
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          jq -r '"Sistema: \(.Metadata.OS.Family) \(.Metadata.OS.Name)", (.Results[]? | "\(.Target | .[0:60]): \(.Vulnerabilities // [] | length)")' /tmp/scan/depois.json
