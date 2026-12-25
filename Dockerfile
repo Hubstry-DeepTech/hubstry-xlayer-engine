@@ -11,6 +11,10 @@ RUN pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir -r re
 
 COPY . .
 
+# Roda sem root
+RUN useradd --create-home --uid 10001 app
+USER app
+
 ENV PORT=8080
 EXPOSE 8080
 
